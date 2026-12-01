@@ -1,0 +1,57 @@
+# Creates the LXC containers of the pipeline, each on its node, and prepares them for Ansible.
+- name: Create the LXC containers on their nodes
+  hosts: proxmox
+  gather_facts: false
+  tasks:
+    - name: Download the Debian 13 container template
+      ansible.builtin.command: "pveam download local {{ lxc_template }}"
+      args:
+        creates: "/var/lib/vz/template/cache/{{ lxc_template }}"
+
+    - name: Public key that the containers will accept for root
+      ansible.builtin.copy:
+        src: ../../segredos/authorized_keys
+        dest: /root/lab-authorized-keys
+        mode: "0600"
+
+    - name: Create the containers that belong to this node
+      ansible.builtin.command: >
+        pct create {{ item.id }} local:vztmpl/{{ lxc_template }}
+        --hostname {{ item.name }}
+        --cores {{ item.cores }} --memory {{ item.memory }} --swap 512
+        --rootfs local-lvm:{{ item.disk }}
+        --net0 name=eth0,bridge=vmbr0,ip={{ item.ip }}/24,gw={{ ansible_host }}
+        --nameserver 1.1.1.1 --searchdomain lab.local
+        --unprivileged 1 --features nesting=1
+        --ssh-public-keys /root/lab-authorized-keys
+        --onboot 1 --start 1 --tags lab
+      args:
+        creates: "/etc/pve/lxc/{{ item.id }}.conf"
+      loop: "{{ lxc_containers | selectattr('node', 'equalto', inventory_hostname) | list }}"
+      loop_control:
+        label: "{{ item.id }} {{ item.name }}"
+
+- name: Prepare the containers for Ansible
+  hosts: containers
+  gather_facts: false
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: 22
+        timeout: 300
+      delegate_to: localhost
+
+    - name: Install Python (Ansible needs it on the target)
+      ansible.builtin.raw: >
+        test -x /usr/bin/python3 ||
+        (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3)
+      register: python_install
+      changed_when: "'Setting up' in python_install.stdout"
+
+    - name: Every container knows the others by name
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '\s{{ item }}(\s|$)'
+        line: "{{ hostvars[item].ansible_host }} {{ item }}.lab.local {{ item }}"
+      loop: "{{ groups['containers'] }}"

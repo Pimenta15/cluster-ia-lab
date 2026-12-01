@@ -1,0 +1,23 @@
+# Managed by Ansible (cluster-ia-lab). Manual edits are overwritten.
+auto lo
+iface lo inet loopback
+
+iface enp0s3 inet manual
+
+# Lab network (host-only): cluster, containers and the admin panel.
+auto vmbr0
+iface vmbr0 inet static
+	address {{ ansible_host }}/24
+	bridge-ports enp0s3
+	bridge-stp off
+	bridge-fd 0
+	post-up sysctl -qw net.ipv4.ip_forward=1
+	post-up iptables -t nat -C POSTROUTING -s {{ lab_network }} ! -d {{ lab_network }} -o enp0s8 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {{ lab_network }} ! -d {{ lab_network }} -o enp0s8 -j MASQUERADE
+
+# VirtualBox NAT on the 2nd card: internet only (each VM has its own NAT; 2nd card = 10.0.3.0/24).
+auto enp0s8
+iface enp0s8 inet static
+	address {{ nat_address }}
+	gateway {{ nat_gateway }}
+
+source /etc/network/interfaces.d/*

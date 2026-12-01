@@ -1,0 +1,122 @@
+# Observability: node exporters on the Proxmox nodes, Prometheus and Grafana in the monitor container.
+- name: Metrics exporter on the Proxmox nodes
+  hosts: proxmox
+  gather_facts: false
+  tasks:
+    - name: Install the node exporter
+      ansible.builtin.apt:
+        name: prometheus-node-exporter
+        update_cache: true
+        cache_valid_time: 3600
+
+- name: Prometheus and Grafana
+  hosts: monitor
+  gather_facts: false
+  vars:
+    grafana_admin_password: "{{ lookup('ansible.builtin.password', playbook_dir ~ '/../../segredos/grafana_admin_password', chars=['ascii_letters', 'digits'], length=16) }}"
+    grafana_settings:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_DEFAULT_THEME: light
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/pipeline.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+  tasks:
+    - name: Prometheus
+      ansible.builtin.apt:
+        name: [prometheus, curl]
+
+    - name: Grafana signing key (official repository)
+      ansible.builtin.get_url:
+        url: https://apt.grafana.com/gpg.key
+        dest: /etc/apt/keyrings/grafana.asc
+        mode: "0644"
+
+    - name: Grafana repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/grafana.sources
+        content: |
+          Types: deb
+          URIs: https://apt.grafana.com
+          Suites: stable
+          Components: main
+          Signed-By: /etc/apt/keyrings/grafana.asc
+
+    - name: Grafana
+      ansible.builtin.apt:
+        name: grafana
+        update_cache: true
+
+    - name: Scrape targets
+      ansible.builtin.template:
+        src: ../templates/prometheus.yml.j2
+        dest: /etc/prometheus/prometheus.yml
+        validate: promtool check config %s
+      notify: Restart Prometheus
+
+    - name: Grafana settings (anonymous viewer, light theme, pipeline dashboard as home)
+      ansible.builtin.lineinfile:
+        path: /etc/default/grafana-server
+        regexp: "^{{ item.key }}="
+        line: "{{ item.key }}={{ item.value }}"
+      loop: "{{ grafana_settings | dict2items }}"
+      notify: Restart Grafana
+
+    - name: Grafana admin password (only used when Grafana creates its database)
+      ansible.builtin.lineinfile:
+        path: /etc/default/grafana-server
+        regexp: "^GF_SECURITY_ADMIN_PASSWORD="
+        line: "GF_SECURITY_ADMIN_PASSWORD={{ grafana_admin_password }}"
+      no_log: true
+      notify: Restart Grafana
+
+    - name: Dashboard folder
+      ansible.builtin.file:
+        path: /var/lib/grafana/dashboards
+        state: directory
+        owner: grafana
+        group: grafana
+        mode: "0755"
+
+    - name: Datasource, dashboard provider and the pipeline dashboard
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ item.dest }}"
+        owner: root
+        group: grafana
+        mode: "0644"
+      loop:
+        - { src: ../files/grafana/datasource.yml, dest: /etc/grafana/provisioning/datasources/prometheus.yml }
+        - { src: ../files/grafana/dashboards.yml, dest: /etc/grafana/provisioning/dashboards/cluster-ia-lab.yml }
+        - { src: ../files/grafana/pipeline.json, dest: /var/lib/grafana/dashboards/pipeline.json }
+      notify: Restart Grafana
+
+    - name: Start Prometheus and Grafana
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop: [prometheus, grafana-server]
+
+    - name: Apply pending restarts
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait for Grafana
+      ansible.builtin.uri:
+        url: http://127.0.0.1:3000/api/health
+      register: grafana_health
+      until: grafana_health.status == 200
+      retries: 30
+      delay: 5
+
+  handlers:
+    - name: Restart Prometheus
+      ansible.builtin.service:
+        name: prometheus
+        state: restarted
+
+    - name: Restart Grafana
+      ansible.builtin.service:
+        name: grafana-server
+        state: restarted

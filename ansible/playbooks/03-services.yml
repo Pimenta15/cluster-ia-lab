@@ -1,0 +1,361 @@
+# Installs the database, the queue and the AI pipeline services in their containers.
+- name: Common setup of every container
+  hosts: containers
+  gather_facts: false
+  vars:
+    secrets_dir: "{{ playbook_dir }}/../../segredos"
+  tasks:
+    - name: Base packages and the metrics exporter
+      ansible.builtin.apt:
+        name: [ca-certificates, curl, prometheus-node-exporter]
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Time zone
+      ansible.builtin.file:
+        src: /usr/share/zoneinfo/America/Recife
+        dest: /etc/localtime
+        state: link
+        force: true
+
+- name: PostgreSQL
+  hosts: db
+  gather_facts: false
+  vars:
+    db_password: "{{ lookup('ansible.builtin.password', playbook_dir ~ '/../../segredos/db_password', chars=['ascii_letters', 'digits'], length=24) }}"
+  tasks:
+    - name: Install PostgreSQL
+      ansible.builtin.apt:
+        name: postgresql
+
+    - name: Find the PostgreSQL config folder
+      ansible.builtin.shell: ls -d /etc/postgresql/*/main | tail -1
+      register: pg_conf
+      changed_when: false
+
+    - name: Listen on the lab network
+      ansible.builtin.lineinfile:
+        path: "{{ pg_conf.stdout }}/postgresql.conf"
+        regexp: '^#?listen_addresses'
+        line: "listen_addresses = '*'"
+      notify: Restart PostgreSQL
+
+    - name: Allow the pipeline user from the lab network
+      ansible.builtin.lineinfile:
+        path: "{{ pg_conf.stdout }}/pg_hba.conf"
+        line: "host {{ db_name }} {{ db_user }} {{ lab_network }} scram-sha-256"
+      notify: Restart PostgreSQL
+
+    - name: Apply the config now
+      ansible.builtin.meta: flush_handlers
+
+    - name: Create or update the pipeline user
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - postgres
+          - --
+          - psql
+          - -v
+          - ON_ERROR_STOP=1
+          - -c
+          - >-
+            DO $$ BEGIN
+            IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{{ db_user }}') THEN
+            CREATE ROLE {{ db_user }} LOGIN PASSWORD '{{ db_password }}';
+            ELSE ALTER ROLE {{ db_user }} PASSWORD '{{ db_password }}'; END IF; END $$;
+      changed_when: false
+      no_log: true
+
+    - name: Check whether the database exists
+      ansible.builtin.command: runuser -u postgres -- psql -tAc "SELECT 1 FROM pg_database WHERE datname = '{{ db_name }}'"
+      register: db_exists
+      changed_when: false
+
+    # The container has no locale, so the default template would be SQL_ASCII
+    # (psycopg then returns text columns as bytes). Force UTF-8.
+    - name: Create the database (UTF-8)
+      ansible.builtin.command: >
+        runuser -u postgres -- createdb -O {{ db_user }} -E UTF8 -T template0 --locale=C.UTF-8 {{ db_name }}
+      when: db_exists.stdout != "1"
+
+    - name: Copy the schema
+      ansible.builtin.copy:
+        src: ../../pipeline/lab_pipeline/schema.sql
+        dest: /var/lib/postgresql/schema.sql
+        owner: postgres
+        mode: "0644"
+
+    - name: Apply the schema as the pipeline user
+      ansible.builtin.command: >
+        runuser -u postgres -- psql -v ON_ERROR_STOP=1 -d {{ db_name }}
+        -c "SET ROLE {{ db_user }}" -f /var/lib/postgresql/schema.sql
+      changed_when: false
+
+  handlers:
+    - name: Restart PostgreSQL
+      ansible.builtin.service:
+        name: postgresql
+        state: restarted
+
+- name: RabbitMQ
+  hosts: fila
+  gather_facts: false
+  vars:
+    mq_password: "{{ lookup('ansible.builtin.password', playbook_dir ~ '/../../segredos/mq_password', chars=['ascii_letters', 'digits'], length=24) }}"
+    mq_admin_password: "{{ lookup('ansible.builtin.password', playbook_dir ~ '/../../segredos/rabbitmq_admin_password', chars=['ascii_letters', 'digits'], length=16) }}"
+  tasks:
+    - name: Install RabbitMQ
+      ansible.builtin.apt:
+        name: rabbitmq-server
+
+    - name: Enable the web panel and the Prometheus endpoint
+      ansible.builtin.command: rabbitmq-plugins enable rabbitmq_management rabbitmq_prometheus
+      register: plugins
+      changed_when: "'started' in plugins.stdout or 'enabled' in plugins.stdout"
+
+    - name: Users (pipeline for the services, admin for the web panel)
+      ansible.builtin.shell: |
+        set -e
+        rabbitmqctl add_user {{ item.name }} '{{ item.password }}' 2>/dev/null || rabbitmqctl change_password {{ item.name }} '{{ item.password }}'
+        rabbitmqctl set_permissions -p / {{ item.name }} '.*' '.*' '.*'
+        rabbitmqctl set_user_tags {{ item.name }} {{ item.tags }}
+      loop:
+        - { name: "{{ mq_user }}", password: "{{ mq_password }}", tags: "" }
+        - { name: admin, password: "{{ mq_admin_password }}", tags: administrator }
+      changed_when: false
+      no_log: true
+
+- name: Pipeline code in the service containers
+  hosts: api:ocr:classificador:llm
+  gather_facts: false
+  vars:
+    db_password: "{{ lookup('ansible.builtin.password', playbook_dir ~ '/../../segredos/db_password', chars=['ascii_letters', 'digits'], length=24) }}"
+    mq_password: "{{ lookup('ansible.builtin.password', playbook_dir ~ '/../../segredos/mq_password', chars=['ascii_letters', 'digits'], length=24) }}"
+    extra_packages:
+      api: [fonts-dejavu-core]
+      ocr: [tesseract-ocr, tesseract-ocr-por, poppler-utils]
+      classificador: []
+      llm: [libgomp1, libcurl4t64]
+  tasks:
+    - name: System packages
+      ansible.builtin.apt:
+        name: "{{ ['python3-venv', 'python3-packaging'] + extra_packages[inventory_hostname] }}"
+
+    - name: Service user
+      ansible.builtin.user:
+        name: pipeline
+        system: true
+        home: /opt/lab-pipeline
+        create_home: false
+        shell: /usr/sbin/nologin
+
+    - name: Code folder
+      ansible.builtin.file:
+        path: /opt/lab-pipeline
+        state: directory
+        owner: pipeline
+        mode: "0755"
+
+    - name: Copy the code
+      ansible.builtin.copy:
+        src: ../../pipeline/
+        dest: /opt/lab-pipeline/
+        owner: pipeline
+        mode: preserve
+      notify: Restart pipeline services
+
+    - name: Python environment with the dependencies
+      ansible.builtin.pip:
+        requirements: /opt/lab-pipeline/requirements.txt
+        virtualenv: /opt/lab-pipeline/venv
+        virtualenv_command: python3 -m venv
+      notify: Restart pipeline services
+
+    - name: Settings (database, queue, node)
+      ansible.builtin.template:
+        src: ../templates/lab-pipeline.env.j2
+        dest: /etc/lab-pipeline.env
+        owner: root
+        group: pipeline
+        mode: "0640"
+      notify: Restart pipeline services
+
+  handlers:
+    - name: Restart pipeline services
+      ansible.builtin.shell: systemctl try-restart 'lab-*' || true
+
+- name: API and demo examples
+  hosts: api
+  gather_facts: false
+  vars:
+    service:
+      description: Pipeline API and upload page
+      command: /opt/lab-pipeline/venv/bin/uvicorn lab_pipeline.api:app --host 0.0.0.0 --port 8000
+  tasks:
+    - name: Render the example documents
+      ansible.builtin.command: >
+        runuser -u pipeline -- /opt/lab-pipeline/venv/bin/python -m lab_pipeline.make_examples /opt/lab-pipeline/examples
+      args:
+        chdir: /opt/lab-pipeline
+        creates: /opt/lab-pipeline/examples
+
+    - name: API service
+      ansible.builtin.template:
+        src: ../templates/lab-service.service.j2
+        dest: /etc/systemd/system/lab-api.service
+      register: unit
+
+    - name: Start the API
+      ansible.builtin.systemd_service:
+        name: lab-api
+        enabled: true
+        state: "{{ 'restarted' if unit.changed else 'started' }}"
+        daemon_reload: true
+
+- name: OCR worker
+  hosts: ocr
+  gather_facts: false
+  vars:
+    service:
+      description: Pipeline OCR worker (Tesseract)
+      command: /opt/lab-pipeline/venv/bin/python -m lab_pipeline.worker_ocr
+  tasks:
+    - name: OCR service
+      ansible.builtin.template:
+        src: ../templates/lab-service.service.j2
+        dest: /etc/systemd/system/lab-worker-ocr.service
+      register: unit
+
+    - name: Start the OCR worker
+      ansible.builtin.systemd_service:
+        name: lab-worker-ocr
+        enabled: true
+        state: "{{ 'restarted' if unit.changed else 'started' }}"
+        daemon_reload: true
+
+- name: Classifier worker
+  hosts: classificador
+  gather_facts: false
+  vars:
+    service:
+      description: Pipeline classifier worker (TF-IDF + logistic regression)
+      command: /opt/lab-pipeline/venv/bin/python -m lab_pipeline.worker_classifier
+  tasks:
+    - name: Train the classifier
+      ansible.builtin.command: >
+        runuser -u pipeline -- /opt/lab-pipeline/venv/bin/python -m lab_pipeline.train_classifier
+        /opt/lab-pipeline/model/classifier.joblib
+      args:
+        chdir: /opt/lab-pipeline
+        creates: /opt/lab-pipeline/model/classifier.joblib
+      register: training
+
+    - name: Training result
+      ansible.builtin.debug:
+        var: training.stdout_lines
+      when: training.changed
+
+    - name: Classifier service
+      ansible.builtin.template:
+        src: ../templates/lab-service.service.j2
+        dest: /etc/systemd/system/lab-worker-classifier.service
+      register: unit
+
+    - name: Start the classifier worker
+      ansible.builtin.systemd_service:
+        name: lab-worker-classifier
+        enabled: true
+        state: "{{ 'restarted' if unit.changed else 'started' }}"
+        daemon_reload: true
+
+- name: LLM server and extraction worker
+  hosts: llm
+  gather_facts: false
+  vars:
+    llama_build: b12870
+    llama_url: "https://github.com/ggml-org/llama.cpp/releases/download/{{ llama_build }}/llama-{{ llama_build }}-bin-ubuntu-x64.tar.gz"
+    model_url: https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf
+    model_file: /opt/llama.cpp/models/qwen2.5-1.5b-instruct-q4_k_m.gguf
+  tasks:
+    - name: llama.cpp folders
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop: [/opt/llama.cpp, /opt/llama.cpp/models]
+
+    - name: Download llama.cpp ({{ llama_build }}, CPU build)
+      ansible.builtin.unarchive:
+        src: "{{ llama_url }}"
+        dest: /opt/llama.cpp
+        remote_src: true
+        creates: /opt/llama.cpp/.installed-{{ llama_build }}
+
+    - name: Mark the installed build
+      ansible.builtin.file:
+        path: /opt/llama.cpp/.installed-{{ llama_build }}
+        state: touch
+        modification_time: preserve
+        access_time: preserve
+
+    - name: Find the llama-server binary
+      ansible.builtin.shell: find /opt/llama.cpp -name llama-server -type f | head -1
+      register: llama_server
+      changed_when: false
+      failed_when: llama_server.stdout == ""
+
+    - name: Download the model (Qwen2.5 1.5B Instruct, Q4_K_M, about 1.1 GB)
+      ansible.builtin.get_url:
+        url: "{{ model_url }}"
+        dest: "{{ model_file }}"
+        mode: "0644"
+        timeout: 120
+
+    - name: llama-server service
+      ansible.builtin.template:
+        src: ../templates/lab-service.service.j2
+        dest: /etc/systemd/system/llama-server.service
+      vars:
+        service:
+          description: llama.cpp server (local LLM)
+          user: pipeline
+          workdir: "{{ llama_server.stdout | dirname }}"
+          environment: ["LD_LIBRARY_PATH={{ llama_server.stdout | dirname }}"]
+          command: >-
+            {{ llama_server.stdout }} -m {{ model_file }} -c 4096 -t 4 --parallel 1
+            --host 0.0.0.0 --port 8080 --metrics
+      register: llama_unit
+
+    - name: Start llama-server
+      ansible.builtin.systemd_service:
+        name: llama-server
+        enabled: true
+        state: "{{ 'restarted' if llama_unit.changed else 'started' }}"
+        daemon_reload: true
+
+    - name: Wait until the model is loaded
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/health
+      register: llama_health
+      until: llama_health.status == 200
+      retries: 60
+      delay: 5
+
+    - name: Extraction service
+      ansible.builtin.template:
+        src: ../templates/lab-service.service.j2
+        dest: /etc/systemd/system/lab-worker-extractor.service
+      vars:
+        service:
+          description: Pipeline extraction worker (LLM)
+          command: /opt/lab-pipeline/venv/bin/python -m lab_pipeline.worker_extractor
+      register: unit
+
+    - name: Start the extraction worker
+      ansible.builtin.systemd_service:
+        name: lab-worker-extractor
+        enabled: true
+        state: "{{ 'restarted' if unit.changed else 'started' }}"
+        daemon_reload: true

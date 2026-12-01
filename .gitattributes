@@ -1,0 +1,8 @@
+# Shell scripts run inside WSL/Linux and must keep LF line endings.
+*.sh text eol=lf
+*.j2 text eol=lf
+*.yml text eol=lf
+*.tpl text eol=lf
+Dockerfile text eol=lf
+# PowerShell scripts are saved as UTF-8 with BOM for Windows PowerShell 5.1.
+*.ps1 text eol=crlf

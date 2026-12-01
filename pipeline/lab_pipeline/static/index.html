@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pipeline de documentos · cluster lab</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1d2430; --muted:#667085; --line:#e4e7ec; --accent:#e57000;
+          --ok:#12805c; --warn:#b54708; --bad:#b42318; --info:#1f5fbf; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:18px 28px; background:#1d2430; color:#fff; display:flex; align-items:baseline; gap:14px; }
+  header h1 { margin:0; font-size:20px; }
+  header span { color:#c5cbd6; font-size:13px; }
+  main { padding:20px 28px; display:grid; gap:18px; grid-template-columns: minmax(0,1.1fr) minmax(0,1fr); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px 18px; }
+  .wide { grid-column: 1 / -1; }
+  h2 { margin:0 0 12px; font-size:15px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); }
+  .flow { display:flex; align-items:stretch; gap:6px; flex-wrap:wrap; }
+  .stage { flex:1 1 120px; border:1px solid var(--line); border-radius:8px; padding:10px; text-align:center; }
+  .stage b { display:block; font-size:14px; }
+  .stage small { color:var(--muted); font-family:ui-monospace, monospace; font-size:12px; }
+  .queue { flex:0 0 74px; display:flex; flex-direction:column; justify-content:center; align-items:center;
+           color:var(--muted); font-size:12px; }
+  .queue strong { font-size:22px; color:var(--ink); }
+  .queue.busy strong { color:var(--warn); }
+  button { font:inherit; border:1px solid var(--line); background:#fff; border-radius:7px; padding:7px 12px; cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:hover { filter:brightness(.96); }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .examples { margin-top:12px; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { font-size:12px; color:var(--muted); font-weight:600; }
+  tbody tr { cursor:pointer; }
+  tbody tr:hover, tbody tr.selected { background:#fff4ea; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:99px; font-size:12px; font-weight:600; background:#eef2f6; }
+  .badge.DONE { background:#dcfae6; color:var(--ok); }
+  .badge.FAILED { background:#fee4e2; color:var(--bad); }
+  .badge.wait { background:#fef0c7; color:var(--warn); }
+  .badge.run { background:#dbe8fe; color:var(--info); }
+  .muted { color:var(--muted); }
+  .steps { display:grid; gap:6px; margin-bottom:14px; }
+  .step { display:grid; grid-template-columns: 120px 1fr 70px; gap:8px; font-size:14px; }
+  .step code { font-size:12px; }
+  pre { white-space:pre-wrap; background:#f2f4f7; padding:10px; border-radius:6px; font-size:12px; max-height:260px; overflow:auto; }
+  #message { min-height:20px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Pipeline de documentos</h1>
+  <span>cluster Proxmox <b>lab</b> · 3 nós · contêineres LXC</span>
+</header>
+<main>
+  <section class="card wide">
+    <h2>Fluxo</h2>
+    <div class="flow" id="flow"></div>
+  </section>
+
+  <section class="card">
+    <h2>Enviar documento</h2>
+    <form id="upload" class="row">
+      <input type="file" id="file" accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff" required>
+      <button class="primary" type="submit">Enviar</button>
+    </form>
+    <div class="examples">
+      <div class="muted">Ou envie um exemplo (pessoas e empresas fictícias):</div>
+      <div class="row" id="examples" style="margin-top:8px"></div>
+    </div>
+    <p id="message" class="muted"></p>
+    <h2 style="margin-top:14px">Documentos</h2>
+    <table>
+      <thead><tr><th>#</th><th>Arquivo</th><th>Situação</th><th>Tipo</th></tr></thead>
+      <tbody id="documents"></tbody>
+    </table>
+  </section>
+
+  <section class="card" id="detail">
+    <h2>Detalhe</h2>
+    <p class="muted">Clique num documento para ver por onde ele passou e o que foi extraído.</p>
+  </section>
+</main>
+
+<script>
+const STATUS = {
+  RECEIVED: ["Na fila do OCR", "wait"], OCR: ["Lendo (OCR)", "run"],
+  OCR_DONE: ["Na fila da classificação", "wait"], CLASSIFYING: ["Classificando", "run"],
+  CLASSIFIED: ["Na fila da extração", "wait"], EXTRACTING: ["Extraindo com LLM", "run"],
+  DONE: ["Concluído", "DONE"], FAILED: ["Falhou", "FAILED"],
+};
+const TYPES = {
+  identidade: "Identidade (RG)", comprovante_residencia: "Comprovante de residência",
+  historico_escolar: "Histórico escolar", nota_fiscal: "Nota fiscal", contrato: "Contrato",
+};
+const STAGES = { ocr: "OCR", classify: "Classificação", extract: "Extração (LLM)" };
+let selectedId = null;
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (key === "class") node.className = value; else if (key.startsWith("on")) node[key] = value; else node.setAttribute(key, value);
+  }
+  for (const child of children) node.append(child instanceof Node ? child : document.createTextNode(child ?? ""));
+  return node;
+}
+
+function badge(status) {
+  const [label, kind] = STATUS[status] || [status, ""];
+  return el("span", { class: `badge ${kind}` }, label);
+}
+
+function seconds(start, end) {
+  return ((new Date(end) - new Date(start)) / 1000).toFixed(1) + " s";
+}
+
+async function getJson(url, options) {
+  const response = await fetch(url, options);
+  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || response.statusText);
+  return response.json();
+}
+
+function renderFlow(overview) {
+  const queues = overview.queues || {};
+  const queueBox = (name, label) => {
+    const count = queues[name];
+    return el("div", { class: `queue ${count > 0 ? "busy" : ""}` }, el("strong", {}, count ?? "?"), label);
+  };
+  const stage = (title, where) => el("div", { class: "stage" }, el("b", {}, title), el("small", {}, where));
+  document.getElementById("flow").replaceChildren(
+    stage("Upload / API", "api · pve1"), queueBox("ocr", "fila OCR"),
+    stage("OCR", "ocr · pve2"), queueBox("classify", "fila classif."),
+    stage("Classificação", "classificador · pve2"), queueBox("extract", "fila extração"),
+    stage("Extração (LLM)", "llm · pve3"), stage("Banco", "db · pve1"),
+  );
+}
+
+function renderDocuments(documents) {
+  const rows = documents.map(doc => {
+    const row = el("tr", { class: doc.id === selectedId ? "selected" : "", onclick: () => select(doc.id) },
+      el("td", {}, String(doc.id)), el("td", {}, doc.filename), el("td", {}, badge(doc.status)),
+      el("td", {}, doc.doc_type ? `${TYPES[doc.doc_type] || doc.doc_type} (${Math.round(doc.type_confidence * 100)}%)` : ""));
+    return row;
+  });
+  document.getElementById("documents").replaceChildren(...rows);
+}
+
+function renderDetail(doc) {
+  const steps = doc.events.map(event => el("div", { class: "step" },
+    el("span", {}, (event.ok ? "✔ " : "✖ ") + (STAGES[event.stage] || event.stage)),
+    el("code", {}, `${event.host} · ${event.node}`),
+    el("span", { class: "muted" }, seconds(event.started_at, event.finished_at))));
+  const checks = doc.field_checks || {};
+  const fieldValue = (key, value) => {
+    if (!value) return el("td", { class: "muted" }, "—");
+    if (checks[key] === false) return el("td", {}, value + " ",
+      el("span", { class: "badge wait", title: "Esse valor não aparece no texto lido pelo OCR" }, "⚠ não está no texto"));
+    return el("td", {}, value);
+  };
+  const fields = doc.fields ? el("table", {}, el("tbody", {}, ...Object.entries(doc.fields).map(([key, value]) =>
+    el("tr", {}, el("th", {}, key.replaceAll("_", " ")), fieldValue(key, value))))) : el("p", { class: "muted" }, "Ainda sem campos extraídos.");
+  document.getElementById("detail").replaceChildren(
+    el("h2", {}, `Documento #${doc.id}`),
+    el("p", {}, el("b", {}, doc.filename), " ", badge(doc.status)),
+    doc.doc_type ? el("p", {}, `Tipo: ${TYPES[doc.doc_type] || doc.doc_type} · confiança ${Math.round(doc.type_confidence * 100)}%`) : "",
+    doc.error ? el("p", { style: "color:var(--bad)" }, doc.error) : "",
+    doc.status === "FAILED" ? el("p", {}, el("button", { type: "button", class: "primary",
+      onclick: () => send(getJson(`/api/documents/${doc.id}/retry`, { method: "POST" })) }, "Reprocessar")) : "",
+    el("h2", {}, "Por onde passou"),
+    el("div", { class: "steps" }, ...(steps.length ? steps : [el("span", { class: "muted" }, "Aguardando o primeiro estágio…")])),
+    el("h2", {}, "Campos extraídos"), fields,
+    doc.ocr_text ? el("details", { style: "margin-top:12px" }, el("summary", {}, "Texto lido pelo OCR"), el("pre", {}, doc.ocr_text)) : "",
+  );
+}
+
+async function select(id) {
+  selectedId = id;
+  renderDetail(await getJson(`/api/documents/${id}`));
+}
+
+async function refresh() {
+  try {
+    const [documents, overview] = await Promise.all([getJson("/api/documents"), getJson("/api/overview")]);
+    renderDocuments(documents);
+    renderFlow(overview);
+    if (selectedId) renderDetail(await getJson(`/api/documents/${selectedId}`));
+  } catch (error) {
+    document.getElementById("message").textContent = "Erro ao atualizar: " + error.message;
+  }
+}
+
+async function send(promise) {
+  const message = document.getElementById("message");
+  try {
+    const { id } = await promise;
+    message.textContent = `Documento #${id} recebido e colocado na fila do OCR.`;
+    selectedId = id;
+    refresh();
+  } catch (error) {
+    message.textContent = "Falha no envio: " + error.message;
+  }
+}
+
+document.getElementById("upload").onsubmit = event => {
+  event.preventDefault();
+  const body = new FormData();
+  body.append("file", document.getElementById("file").files[0]);
+  send(getJson("/api/documents", { method: "POST", body }));
+};
+
+getJson("/api/examples").then(names => document.getElementById("examples").replaceChildren(
+  ...names.map(name => el("button", { type: "button", onclick: () => send(getJson(`/api/examples/${encodeURIComponent(name)}`, { method: "POST" })) }, name)),
+));
+
+const linkedDocument = Number(new URLSearchParams(location.search).get("doc"));
+if (linkedDocument) selectedId = linkedDocument;
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

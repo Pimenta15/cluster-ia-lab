@@ -1,0 +1,19 @@
+# Managed by Ansible (cluster-ia-lab).
+[Unit]
+Description={{ service.description }}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User={{ service.user | default('pipeline') }}
+WorkingDirectory={{ service.workdir | default('/opt/lab-pipeline') }}
+EnvironmentFile=-/etc/lab-pipeline.env
+{% for line in service.environment | default([]) %}
+Environment={{ line }}
+{% endfor %}
+ExecStart={{ service.command }}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

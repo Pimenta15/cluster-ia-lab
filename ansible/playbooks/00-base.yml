@@ -1,0 +1,97 @@
+# Base setup of every Proxmox node:
+# internet through the VirtualBox NAT card, free repositories, /etc/hosts and a root SSH mesh.
+- name: Base configuration of the Proxmox nodes
+  hosts: proxmox
+  gather_facts: true
+  tasks:
+    - name: Network config with the lab bridge and the NAT card as default route
+      ansible.builtin.template:
+        src: ../templates/interfaces.j2
+        dest: /etc/network/interfaces
+        backup: true
+      register: network_config
+
+    - name: Apply the network config
+      ansible.builtin.command: ifreload -a
+      when: network_config.changed
+
+    - name: Check internet access through the NAT card
+      ansible.builtin.command: >
+        curl -sS -m 20 -o /dev/null -w "%{http_code}"
+        http://download.proxmox.com/debian/pve/dists/trixie/Release
+      register: internet_check
+      retries: 3
+      delay: 5
+      until: internet_check.stdout == "200"
+      changed_when: false
+
+    - name: Disable the enterprise repositories (they need a subscription)
+      ansible.builtin.lineinfile:
+        path: "/etc/apt/sources.list.d/{{ item }}"
+        regexp: '^Enabled:'
+        line: 'Enabled: false'
+        insertafter: '^Types:'
+      loop:
+        - pve-enterprise.sources
+        - ceph.sources
+      failed_when: false
+
+    - name: Enable the free Proxmox repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/proxmox.sources
+        content: |
+          Types: deb
+          URIs: http://download.proxmox.com/debian/pve
+          Suites: trixie
+          Components: pve-no-subscription
+          Signed-By: /usr/share/keyrings/proxmox-archive-keyring.gpg
+
+    - name: Update the package lists
+      ansible.builtin.apt:
+        update_cache: true
+
+    - name: Every node knows every other node by name
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '\s{{ item }}(\s|$)'
+        line: "{{ hostvars[item].ansible_host }} {{ item }}.lab.local {{ item }}"
+      loop: "{{ groups['proxmox'] }}"
+
+    - name: Read the root public key of each node
+      ansible.builtin.slurp:
+        src: /root/.ssh/id_rsa.pub
+      register: node_pubkey
+
+    # /root/.ssh/authorized_keys is a symlink to the cluster file; append there so the link survives.
+    - name: Every node trusts the root key of every other node
+      ansible.builtin.shell: |
+        key='{{ hostvars[item].node_pubkey.content | b64decode | trim }}'
+        grep -qxF "$key" /etc/pve/priv/authorized_keys || echo "$key" >> /etc/pve/priv/authorized_keys
+      loop: "{{ groups['proxmox'] }}"
+      register: trust_result
+      changed_when: false
+
+    # VirtualBox jumps a lagging guest clock forward by 60 s at a time; the Proxmox software
+    # watchdog then believes the node hung and resets it. No HA is configured in this lab,
+    # so the watchdog only logs instead of rebooting.
+    - name: Software watchdog logs instead of rebooting the node
+      ansible.builtin.copy:
+        dest: /etc/modprobe.d/softdog-lab.conf
+        content: "options softdog soft_noboot=1\n"
+      register: softdog_config
+
+    - name: Reload the watchdog module with the new option
+      ansible.builtin.shell: |
+        set -e
+        systemctl stop watchdog-mux
+        modprobe -r softdog
+        modprobe softdog
+        systemctl start watchdog-mux
+      when: softdog_config.changed
+
+    - name: Every node knows the SSH host keys of the others
+      ansible.builtin.shell: |
+        ssh-keyscan -t ed25519,rsa {{ hostvars[item].ansible_host }} {{ item }} {{ item }}.lab.local 2>/dev/null \
+          | while read -r line; do grep -qxF "$line" /root/.ssh/known_hosts 2>/dev/null || echo "$line" >> /root/.ssh/known_hosts; done
+      loop: "{{ groups['proxmox'] }}"
+      changed_when: false

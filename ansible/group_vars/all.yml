@@ -1,0 +1,15 @@
+lxc_template: debian-13-standard_13.6-1_amd64.tar.zst
+
+# One LXC container per service, spread over the nodes like the production cluster.
+lxc_containers:
+  - { id: 101, name: db,            node: pve1, ip: 192.168.56.21, cores: 2, memory: 2048, disk: 4 }
+  - { id: 102, name: fila,          node: pve1, ip: 192.168.56.22, cores: 2, memory: 1536, disk: 4 }
+  - { id: 103, name: api,           node: pve1, ip: 192.168.56.23, cores: 2, memory: 1536, disk: 4 }
+  - { id: 104, name: ocr,           node: pve2, ip: 192.168.56.24, cores: 4, memory: 3072, disk: 6 }
+  - { id: 105, name: classificador, node: pve2, ip: 192.168.56.25, cores: 2, memory: 2048, disk: 6 }
+  - { id: 106, name: llm,           node: pve3, ip: 192.168.56.26, cores: 4, memory: 6144, disk: 10 }
+  - { id: 107, name: monitor,       node: pve1, ip: 192.168.56.27, cores: 2, memory: 2048, disk: 6 }
+
+db_name: documentos
+db_user: pipeline
+mq_user: pipeline

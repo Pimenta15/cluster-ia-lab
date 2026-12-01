@@ -1,0 +1,36 @@
+all:
+  vars:
+    ansible_user: root
+    ansible_python_interpreter: /usr/bin/python3
+    cluster_name: lab
+    lab_network: 192.168.56.0/24
+    nat_address: 10.0.3.15/24
+    nat_gateway: 10.0.3.2
+  children:
+    proxmox:
+      hosts:
+        pve1:
+          ansible_host: 192.168.56.11
+          cluster_role: first
+        pve2:
+          ansible_host: 192.168.56.12
+          cluster_role: member
+        pve3:
+          ansible_host: 192.168.56.13
+          cluster_role: member
+    containers:
+      hosts:
+        db:
+          ansible_host: 192.168.56.21
+        fila:
+          ansible_host: 192.168.56.22
+        api:
+          ansible_host: 192.168.56.23
+        ocr:
+          ansible_host: 192.168.56.24
+        classificador:
+          ansible_host: 192.168.56.25
+        llm:
+          ansible_host: 192.168.56.26
+        monitor:
+          ansible_host: 192.168.56.27

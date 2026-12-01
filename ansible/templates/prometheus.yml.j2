@@ -1,0 +1,53 @@
+# Managed by Ansible (cluster-ia-lab).
+global:
+  scrape_interval: 10s
+  evaluation_interval: 10s
+
+scrape_configs:
+  # Proxmox nodes (host CPU, memory, disk).
+  - job_name: proxmox
+    static_configs:
+{% for host in groups['proxmox'] %}
+      - targets: ["{{ hostvars[host].ansible_host }}:9100"]
+        labels: { node: "{{ host }}" }
+{% endfor %}
+
+  # Every LXC container (memory and CPU as seen inside the container).
+  - job_name: containers
+    static_configs:
+{% for item in lxc_containers %}
+      - targets: ["{{ item.ip }}:9100"]
+        labels: { container: "{{ item.name }}", node: "{{ item.node }}" }
+{% endfor %}
+
+  # Pipeline API: documents per status and documents received.
+  - job_name: api
+    metrics_path: /metrics/
+    static_configs:
+      - targets: ["{{ hostvars['api'].ansible_host }}:8000"]
+        labels: { container: "api", node: "pve1" }
+
+  # Workers: time and count per stage.
+  - job_name: workers
+    static_configs:
+      - targets: ["{{ hostvars['ocr'].ansible_host }}:8001"]
+        labels: { container: "ocr", node: "pve2" }
+      - targets: ["{{ hostvars['classificador'].ansible_host }}:8001"]
+        labels: { container: "classificador", node: "pve2" }
+      - targets: ["{{ hostvars['llm'].ansible_host }}:8001"]
+        labels: { container: "llm", node: "pve3" }
+
+  # RabbitMQ: messages waiting in each queue.
+  - job_name: rabbitmq
+    metrics_path: /metrics/detailed
+    params:
+      family: [queue_coarse_metrics]
+    static_configs:
+      - targets: ["{{ hostvars['fila'].ansible_host }}:15692"]
+        labels: { container: "fila", node: "pve1" }
+
+  # llama.cpp server: tokens per second and requests in flight.
+  - job_name: llm
+    static_configs:
+      - targets: ["{{ hostvars['llm'].ansible_host }}:8080"]
+        labels: { container: "llm", node: "pve3" }

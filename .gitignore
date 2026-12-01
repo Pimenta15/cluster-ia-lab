@@ -1,0 +1,5 @@
+segredos/
+*.iso
+__pycache__/
+*.pyc
+apresentacao/

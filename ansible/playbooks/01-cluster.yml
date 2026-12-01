@@ -1,0 +1,69 @@
+# Creates the "lab" cluster on pve1 and joins pve2 and pve3 (one at a time, as Proxmox requires).
+- name: Create the cluster on the first node
+  hosts: proxmox
+  gather_facts: false
+  tasks:
+    - name: Check whether the node already belongs to a cluster
+      ansible.builtin.stat:
+        path: /etc/pve/corosync.conf
+      register: corosync_conf
+
+    - name: Create the cluster
+      ansible.builtin.command: "pvecm create {{ cluster_name }} --link0 {{ ansible_host }}"
+      when: cluster_role == 'first' and not corosync_conf.stat.exists
+
+- name: Join the other nodes
+  hosts: proxmox
+  gather_facts: false
+  serial: 1
+  tasks:
+    - name: Check whether the node already belongs to a cluster
+      ansible.builtin.stat:
+        path: /etc/pve/corosync.conf
+      register: corosync_conf
+
+    - name: Join the cluster through the first node (SSH, no password)
+      ansible.builtin.command: >
+        pvecm add {{ hostvars[groups['proxmox'][0]].ansible_host }}
+        --use_ssh 1 --link0 {{ ansible_host }}
+      when: cluster_role == 'member' and not corosync_conf.stat.exists
+
+    - name: Wait until the cluster is quorate
+      ansible.builtin.command: pvecm status
+      register: cluster_status
+      until: "'Quorate:          Yes' in cluster_status.stdout"
+      retries: 12
+      delay: 10
+      changed_when: false
+
+- name: Tolerate the pauses of nested VMs
+  hosts: pve1
+  gather_facts: false
+  tasks:
+    # VirtualBox on top of the Windows hypervisor sometimes stalls a VM for a few seconds;
+    # with the default 3 s token corosync drops the node from the membership.
+    - name: Raise the corosync token timeout to 10 s
+      ansible.builtin.shell: |
+        set -e
+        grep -q '^\s*token:' /etc/pve/corosync.conf && exit 0
+        cp /etc/pve/corosync.conf /etc/pve/corosync.conf.new
+        version=$(awk '/config_version:/ {print $2}' /etc/pve/corosync.conf.new)
+        sed -i "s/config_version: $version/config_version: $((version + 1))/" /etc/pve/corosync.conf.new
+        sed -i '/^totem {/a\  token: 10000' /etc/pve/corosync.conf.new
+        mv /etc/pve/corosync.conf.new /etc/pve/corosync.conf
+        echo changed
+      register: token_change
+      changed_when: "'changed' in token_change.stdout"
+
+- name: Show the cluster
+  hosts: pve1
+  gather_facts: false
+  tasks:
+    - name: List the cluster nodes
+      ansible.builtin.command: pvecm nodes
+      register: cluster_nodes
+      changed_when: false
+
+    - name: Cluster nodes
+      ansible.builtin.debug:
+        var: cluster_nodes.stdout_lines
